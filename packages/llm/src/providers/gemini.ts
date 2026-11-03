@@ -1,6 +1,6 @@
 import "server-only";
 
-import { GoogleGenAI, FileState } from "@google/genai";
+import { GoogleGenAI, FileState, ThinkingLevel } from "@google/genai";
 import type { FunctionDeclaration, Content, Part } from "@google/genai";
 // LLM provider adapter cutover (cinatra#151 Stage 2): the connector's API-key
 // reader, request-header builder and telemetry log writer resolve through the
@@ -25,6 +25,16 @@ import {
 import { BatchNotSupportedError } from "../errors";
 
 export const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+
+/**
+ * Gemini 3.5 Flash-Lite takes `thinkingLevel` and defaults to "minimal". Google
+ * advises "medium" or higher for tool calling. Gemini 2.5 models reject
+ * `thinkingLevel`, so only the Flash-Lite id gets a thinking config.
+ */
+function geminiThinkingConfig(model: string, hasTools: boolean): { thinkingConfig?: { thinkingLevel: ThinkingLevel } } {
+  if (!hasTools || !/^gemini-3\.5-flash-lite/.test(model)) return {};
+  return { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } };
+}
 
 const MAX_TOOL_RESULT_CHARS = 8000;
 
@@ -254,6 +264,7 @@ export function createGeminiProviderAdapter(apiKey: string): LlmProviderAdapter 
             responseMimeType: input.outputSchema ? "application/json" : undefined,
             responseJsonSchema: input.outputSchema,
             abortSignal: input.signal,
+            ...geminiThinkingConfig(resolvedModel, Boolean(toolDefs && toolDefs.length > 0)),
             ...(toolDefs ? { tools: [{ functionDeclarations: toolDefs }] } : {}),
           },
         });
@@ -277,15 +288,20 @@ export function createGeminiProviderAdapter(apiKey: string): LlmProviderAdapter 
           break;
         }
 
-        // Add model response to contents
-        const modelParts: Part[] = [];
-        if (response.text) {
-          modelParts.push({ text: response.text });
-        }
-        for (const fc of functionCalls) {
-          modelParts.push({
-            functionCall: { name: fc.name ?? "", args: fc.args ?? {} },
-          });
+        // Add model response to contents. Echo the model's own parts: Gemini 3.x
+        // requires the `thoughtSignature` and the function-call `id` to come back
+        // unchanged, or the next request fails with HTTP 400.
+        const echoedParts = response.candidates?.[0]?.content?.parts;
+        const modelParts: Part[] = echoedParts && echoedParts.length > 0 ? [...echoedParts] : [];
+        if (modelParts.length === 0) {
+          if (response.text) {
+            modelParts.push({ text: response.text });
+          }
+          for (const fc of functionCalls) {
+            modelParts.push({
+              functionCall: { ...(fc.id ? { id: fc.id } : {}), name: fc.name ?? "", args: fc.args ?? {} },
+            });
+          }
         }
         contents.push({ role: "model", parts: modelParts });
 
@@ -305,7 +321,7 @@ export function createGeminiProviderAdapter(apiKey: string): LlmProviderAdapter 
 
               let parsedResult: Record<string, unknown>;
               try { parsedResult = JSON.parse(truncateResult(resultSummary)); } catch { parsedResult = { result: truncateResult(resultSummary) }; }
-              resultParts.push({ functionResponse: { name: fc.name, response: parsedResult } });
+              resultParts.push({ functionResponse: { ...(fc.id ? { id: fc.id } : {}), name: fc.name, response: parsedResult } });
               continue;
             }
           }
@@ -325,6 +341,7 @@ export function createGeminiProviderAdapter(apiKey: string): LlmProviderAdapter 
 
           resultParts.push({
             functionResponse: {
+              ...(fc.id ? { id: fc.id } : {}),
               name: fc.name ?? "",
               response: parsedResult,
             },
@@ -384,12 +401,15 @@ export function createGeminiProviderAdapter(apiKey: string): LlmProviderAdapter 
             systemInstruction: input.system,
             maxOutputTokens: input.maxTokens ?? 4096,
             abortSignal: input.signal,
+            ...geminiThinkingConfig(resolvedModel, Boolean(toolDefs && toolDefs.length > 0)),
             ...(toolDefs ? { tools: [{ functionDeclarations: toolDefs }] } : {}),
           },
         });
 
         let fullText = "";
-        const functionCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+        const functionCalls: Array<{ id?: string; name: string; args: Record<string, unknown> }> = [];
+        // Raw model parts in arrival order, so `thoughtSignature` survives the round trip.
+        const echoedParts: Part[] = [];
         let lastUsageMetadata: unknown = null;
 
         try {
@@ -400,10 +420,14 @@ export function createGeminiProviderAdapter(apiKey: string): LlmProviderAdapter 
               input.onTextDelta(text);
             }
 
+            const chunkParts = chunk.candidates?.[0]?.content?.parts;
+            if (chunkParts) echoedParts.push(...chunkParts);
+
             // Collect function calls from chunks
             if (chunk.functionCalls) {
               for (const fc of chunk.functionCalls) {
                 functionCalls.push({
+                  ...(fc.id ? { id: fc.id } : {}),
                   name: fc.name ?? "",
                   args: (fc.args ?? {}) as Record<string, unknown>,
                 });
@@ -437,13 +461,18 @@ export function createGeminiProviderAdapter(apiKey: string): LlmProviderAdapter 
           break;
         }
 
-        // Add model response to contents
+        // Add model response to contents. Echo the raw parts when the stream gave
+        // them (Gemini 3.x needs `thoughtSignature` and call `id` back unchanged).
         const modelParts: Part[] = [];
-        if (fullText) {
-          modelParts.push({ text: fullText });
-        }
-        for (const fc of functionCalls) {
-          modelParts.push({ functionCall: { name: fc.name, args: fc.args } });
+        if (echoedParts.some((part) => part.functionCall)) {
+          modelParts.push(...echoedParts);
+        } else {
+          if (fullText) {
+            modelParts.push({ text: fullText });
+          }
+          for (const fc of functionCalls) {
+            modelParts.push({ functionCall: { ...(fc.id ? { id: fc.id } : {}), name: fc.name, args: fc.args } });
+          }
         }
         contents.push({ role: "model", parts: modelParts });
 
@@ -470,7 +499,7 @@ export function createGeminiProviderAdapter(apiKey: string): LlmProviderAdapter 
 
               let parsedResult: Record<string, unknown>;
               try { parsedResult = JSON.parse(truncateResult(resultSummary)); } catch { parsedResult = { result: truncateResult(resultSummary) }; }
-              resultParts.push({ functionResponse: { name: fc.name, response: parsedResult } });
+              resultParts.push({ functionResponse: { ...(fc.id ? { id: fc.id } : {}), name: fc.name, response: parsedResult } });
               continue;
             }
           }
@@ -496,7 +525,7 @@ export function createGeminiProviderAdapter(apiKey: string): LlmProviderAdapter 
           }
 
           resultParts.push({
-            functionResponse: { name: fc.name, response: parsedResult },
+            functionResponse: { ...(fc.id ? { id: fc.id } : {}), name: fc.name, response: parsedResult },
           });
         }
         contents.push({ role: "user", parts: resultParts });
